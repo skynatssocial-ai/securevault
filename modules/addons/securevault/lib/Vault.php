@@ -34,39 +34,66 @@ class Vault
             return self::$keyCache;
         }
 
-        $row = Capsule::table('mod_securevault_settings')->where('setting', 'encryption_key')->first();
-
-        if (!$row || empty($row->value)) {
-            throw new \RuntimeException('Secure Vault encryption key is missing. Reactivate the Secure Ticket Vault addon module.');
+        // Prefer an external key (constant in configuration.php or env var) over DB storage
+        $hexKey = null;
+        if (defined('SECUREVAULT_ENCRYPTION_KEY') && is_string(SECUREVAULT_ENCRYPTION_KEY) && SECUREVAULT_ENCRYPTION_KEY !== '') {
+            $hexKey = SECUREVAULT_ENCRYPTION_KEY;
+        } else {
+            $envKey = getenv('SECUREVAULT_ENCRYPTION_KEY');
+            if (is_string($envKey) && $envKey !== '') {
+                $hexKey = $envKey;
+            }
         }
 
-        self::$keyCache = hex2bin($row->value);
+        if ($hexKey === null) {
+            $row = Capsule::table('mod_securevault_settings')->where('setting', 'encryption_key')->first();
+            if (!$row || empty($row->value)) {
+                throw new \RuntimeException('Secure Vault encryption key is missing. Reactivate the Secure Ticket Vault addon module.');
+            }
+            $hexKey = $row->value;
+        }
+
+        $binKey = hex2bin(trim((string) $hexKey));
+        if ($binKey === false || strlen($binKey) !== 32) {
+            throw new \RuntimeException('Secure Vault encryption key is invalid (expected 64 hex characters / 256 bits).');
+        }
+
+        self::$keyCache = $binKey;
         return self::$keyCache;
     }
 
-    protected static function encrypt($plaintext)
+    protected static function encrypt($plaintext, $ticketId = null)
     {
         $key = self::getKey();
         $iv = random_bytes(12);
         $tag = '';
-        $cipher = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+        $aad = $ticketId !== null ? 'ticket:' . (int) $ticketId : '';
+        $cipher = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad);
         if ($cipher === false) {
             throw new \RuntimeException('Encryption failed.');
         }
-        return base64_encode($iv . $tag . $cipher);
+        $encoded = base64_encode($iv . $tag . $cipher);
+        return $ticketId !== null ? 'v2:' . $encoded : $encoded;
     }
 
-    protected static function decrypt($encoded)
+    protected static function decrypt($encoded, $ticketId = null)
     {
         $key = self::getKey();
-        $raw = base64_decode($encoded);
+        $encoded = (string) $encoded;
+        $aad = '';
+        if (strpos($encoded, 'v2:') === 0) {
+            $encoded = substr($encoded, 3);
+            $aad = $ticketId !== null ? 'ticket:' . (int) $ticketId : '';
+        }
+
+        $raw = base64_decode($encoded, true);
         if ($raw === false || strlen($raw) < 28) {
             return null;
         }
         $iv = substr($raw, 0, 12);
         $tag = substr($raw, 12, 16);
         $cipher = substr($raw, 28);
-        $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+        $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad);
         return $plain === false ? null : $plain;
     }
 
@@ -84,21 +111,38 @@ class Vault
      */
     public static function addEntry($ticketId, $label, $value, $byType, $byId, $byName)
     {
+        $ticketId = (int) $ticketId;
         $label = trim((string) $label);
-        $value = trim((string) $value);
+        $value = (string) $value;
 
-        if ($label === '' || $value === '') {
+        if ($label === '' || trim($value) === '') {
             throw new \InvalidArgumentException('Label and value are both required.');
         }
 
+        $labelLen = function_exists('mb_strlen') ? mb_strlen($label, 'UTF-8') : strlen($label);
+        if ($labelLen > 191) {
+            throw new \InvalidArgumentException('Label must be 191 characters or fewer.');
+        }
+
+        if (strlen($value) > 48000) {
+            throw new \InvalidArgumentException('Value is too large (maximum 48,000 bytes).');
+        }
+
+        $safeByName = null;
+        if ($byName !== null) {
+            $safeByName = function_exists('mb_substr')
+                ? mb_substr((string) $byName, 0, 191, 'UTF-8')
+                : substr((string) $byName, 0, 191);
+        }
+
         return Capsule::table('mod_securevault_entries')->insertGetId([
-            'ticket_id'       => (int) $ticketId,
+            'ticket_id'       => $ticketId,
             'label'           => $label,
             'entry_type'      => 'note',
-            'value_encrypted' => self::encrypt($value),
+            'value_encrypted' => self::encrypt($value, $ticketId),
             'added_by_type'   => $byType === 'client' ? 'client' : 'admin',
             'added_by_id'     => $byId !== null ? (int) $byId : null,
-            'added_by_name'   => $byName,
+            'added_by_name'   => $safeByName,
             'created_at'      => date('Y-m-d H:i:s'),
         ]);
     }
@@ -119,15 +163,18 @@ class Vault
      * entry belongs to a ticket the requester is allowed to view before
      * calling this.
      */
-    public static function revealEntry($entryId)
+    public static function revealEntry($entryId, $expectedTicketId = null)
     {
         $row = Capsule::table('mod_securevault_entries')->where('id', (int) $entryId)->first();
         if (!$row) {
             return null;
         }
+        if ($expectedTicketId !== null && (int) $row->ticket_id !== (int) $expectedTicketId) {
+            return null;
+        }
         return [
             'label' => $row->label,
-            'value' => self::decrypt($row->value_encrypted),
+            'value' => self::decrypt($row->value_encrypted, (int) $row->ticket_id),
         ];
     }
 
@@ -187,7 +234,7 @@ class Vault
     public static function consumePendingFromRequest($ticketId, $byType, $byId, $byName)
     {
         $raw = $_POST['securevault_pending'] ?? '';
-        if ($raw === '') {
+        if (!is_string($raw) || $raw === '' || strlen($raw) > 262144) {
             return;
         }
 
@@ -196,10 +243,14 @@ class Vault
             return;
         }
 
+        $items = array_slice($items, 0, 20);
         foreach ($items as $item) {
-            $label = $item['label'] ?? '';
-            $value = $item['value'] ?? '';
-            if ($label === '' || $value === '') {
+            if (!is_array($item)) {
+                continue;
+            }
+            $label = is_string($item['label'] ?? null) ? $item['label'] : '';
+            $value = is_string($item['value'] ?? null) ? $item['value'] : '';
+            if (trim($label) === '' || trim($value) === '') {
                 continue;
             }
             try {
@@ -224,15 +275,13 @@ class Vault
     protected static function sharedStyles()
     {
         return <<<CSS
-        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
-        
         .sv-fab {
             position: fixed; z-index: 99998; right: 24px; bottom: 24px;
             background: linear-gradient(135deg, #e11d48 0%, #be123c 100%);
             color: #fff; border: none; border-radius: 999px;
             padding: 12px 24px; font-size: 14px; font-weight: 600; cursor: pointer;
             box-shadow: 0 10px 15px -3px rgba(225, 29, 72, 0.3), 0 4px 6px -4px rgba(225, 29, 72, 0.3);
-            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             display: flex; align-items: center; gap: 8px;
             transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
         }
@@ -263,7 +312,7 @@ class Vault
             max-height: 84vh; overflow-y: auto; padding: 24px;
             box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
             border: 1px solid rgba(226, 232, 240, 0.8);
-            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             transform: scale(0.95) translateY(10px);
             transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
         }
@@ -442,14 +491,22 @@ class Vault
         $template = $vars['templatefile'] ?? '';
 
         if ($script === 'viewticket.php' || $template === 'viewticket') {
+            $clientUid = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
+            if ($clientUid <= 0) {
+                return '';
+            }
+
             // First try resolving via the internal ticket ID template variables directly
             $ticketId = $vars['id'] ?? ($vars['ticketid'] ?? null);
 
             if (!$ticketId) {
-                // If not found, resolve from the masked ticket number (tid)
+                // If not found, resolve from the masked ticket number (tid) scoped to the logged-in client
                 $tid = $vars['tid'] ?? ($_GET['tid'] ?? null);
-                if ($tid !== null) {
-                    $ticket = Capsule::table('tbltickets')->where('tid', $tid)->first();
+                if (is_scalar($tid) && (string) $tid !== '') {
+                    $ticket = Capsule::table('tbltickets')
+                        ->where('tid', (string) $tid)
+                        ->where('userid', $clientUid)
+                        ->first();
                     if ($ticket) {
                         $ticketId = $ticket->id;
                     }
@@ -485,7 +542,7 @@ class Vault
             'ticketId'  => $ticketId ? (int) $ticketId : null,
             'isNew'     => (bool) $isNewTicketPage,
             'csrfToken' => $csrfToken,
-        ]);
+        ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 
         // Output only:
         //   1. A tiny inline <script> that sets window.sv_config
@@ -495,9 +552,10 @@ class Vault
         // which was causing "Invalid or unexpected token" syntax errors in
         // custom WHMCS themes where the hook output was placed in a context
         // the browser parsed as JavaScript.
+        $escapedAssetBase = htmlspecialchars($assetBase, ENT_QUOTES, 'UTF-8');
         return '<script>window.sv_config=' . $config . ';</script>'
-             . '<link rel="stylesheet" href="' . htmlspecialchars($assetBase) . '/client.css">'
-             . '<script src="' . htmlspecialchars($assetBase) . '/client.js"></script>';
+             . '<link rel="stylesheet" href="' . $escapedAssetBase . '/client.css">'
+             . '<script src="' . $escapedAssetBase . '/client.js"></script>';
     }
 
 
@@ -514,11 +572,12 @@ class Vault
             $token = \WHMCS\Session\Token::get();
         }
         $btnText = $hasData ? 'Show Sensitive Data' : 'Add Sensitive Data';
+        $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
         ob_start();
         ?>
         <style><?php echo $styles; ?></style>
-        <div id="<?php echo $uid; ?>">
-            <button type="button" class="sv-fab" style="position:static;display:none;"><?php echo htmlspecialchars($btnText); ?></button>
+        <div id="<?php echo htmlspecialchars($uid, ENT_QUOTES, 'UTF-8'); ?>">
+            <button type="button" class="sv-fab" style="position:static;display:none;"><?php echo htmlspecialchars($btnText, ENT_QUOTES, 'UTF-8'); ?></button>
             <div class="sv-overlay">
                 <div class="sv-modal">
                     <div class="sv-modal-header">
@@ -528,8 +587,8 @@ class Vault
                     <div class="sv-sub">Everything here is permanently deleted the moment this ticket is closed.</div>
                     <div class="sv-list"></div>
                     <div class="sv-form-group">
-                        <input type="text" class="sv-label" placeholder="Label (e.g. cPanel login)">
-                        <textarea class="sv-value" placeholder="Value(s) - e.g.&#10;Username: admin&#10;Password: ...&#10;URL: ..."></textarea>
+                        <input type="text" class="sv-label" maxlength="191" autocomplete="off" placeholder="Label (e.g. cPanel login)">
+                        <textarea class="sv-value" autocomplete="off" placeholder="Value(s) - e.g.&#10;Username: admin&#10;Password: ...&#10;URL: ..."></textarea>
                     </div>
                     <div class="sv-actions">
                         <button type="button" class="sv-btn sv-add sv-btn-primary">Add to vault</button>
@@ -540,17 +599,17 @@ class Vault
         <script>
         (function () {
             function init() {
-                var root = document.getElementById(<?php echo json_encode($uid); ?>);
+                var root = document.getElementById(<?php echo json_encode($uid, $jsonFlags); ?>);
                 if (!root) { return; }
                 var ticketId = <?php echo (int) $ticketId; ?>;
-                var ajaxUrl = <?php echo json_encode($ajaxUrl); ?>;
-                var csrfToken = <?php echo json_encode($token); ?>;
+                var ajaxUrl = <?php echo json_encode($ajaxUrl, $jsonFlags); ?>;
+                var csrfToken = <?php echo json_encode($token, $jsonFlags); ?>;
                 var fab = root.querySelector('.sv-fab');
                 var overlay = root.querySelector('.sv-overlay');
                 var listEl = root.querySelector('.sv-list');
                 var labelInput = root.querySelector('.sv-label');
                 var valueInput = root.querySelector('.sv-value');
-                var initialText = <?php echo json_encode($btnText); ?>;
+                var initialText = <?php echo json_encode($btnText, $jsonFlags); ?>;
 
                 function updateBtnText(count) {
                     var isFab = fab.classList.contains('sv-fab');
@@ -654,8 +713,8 @@ class Vault
 
                 function esc(s) {
                     var d = document.createElement('div');
-                    d.innerText = s == null ? '' : s;
-                    return d.innerHTML;
+                    d.textContent = s == null ? '' : String(s);
+                    return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
                 }
                 function post(action, data) {
                     data = data || {};
@@ -685,7 +744,9 @@ class Vault
                             : ' <span class="sv-badge sv-badge-client">client</span>';
                         var adderName = esc(e.added_by_name || e.added_by_type);
 
-                        html += '<tr data-id="' + e.id + '">' +
+                        var entryId = parseInt(e.id, 10);
+
+                        html += '<tr data-id="' + entryId + '">' +
                             '<td style="font-weight:600;color:#334155;">' + esc(e.label) + '</td>' +
                             '<td class="sv-value-cell"><span class="sv-masked">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</span> <button type="button" class="sv-link-btn sv-reveal">reveal</button></td>' +
                             '<td class="sv-meta">' + adderName + badge + '</td>' +
@@ -737,8 +798,9 @@ class Vault
 
                 root.querySelector('.sv-add').addEventListener('click', function () {
                     var label = labelInput.value.trim();
-                    var value = valueInput.value.trim();
-                    if (!label || !value) { alert('Please fill in both the label and the value(s).'); return; }
+                    var value = valueInput.value;
+                    if (!label || !value.trim()) { alert('Please fill in both the label and the value(s).'); return; }
+                    if (label.length > 191) { alert('Label must be 191 characters or fewer.'); return; }
                     post('add', { label: label, value: value }).then(function (res) {
                         if (res.success) { labelInput.value = ''; valueInput.value = ''; load(); }
                         else { alert(res.message || 'Could not add entry.'); }

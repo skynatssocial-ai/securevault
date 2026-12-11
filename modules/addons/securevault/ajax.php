@@ -3,10 +3,12 @@
  * Secure Ticket Vault - ajax.php
  *
  * Called from both the admin-area and client-area widgets. Access control:
- *   - Admin: any logged-in admin staff member (session adminid) can act on
- *     any ticket, same as native WHMCS ticket access.
- *   - Client: must be logged in, and the ticket must belong to their
- *     account (checked via GetTicket API against session uid).
+ *   - Admin: active logged-in staff (tbladmins.disabled = 0) who is either
+ *     a Full Administrator (roleid = 1), assigned/flagged to the ticket
+ *     (tbltickets.flag), or assigned to the ticket's department
+ *     (tbltickets.did in tbladmins.supportdepts).
+ *   - Client: logged-in client whose userid owns the ticket (and, for
+ *     legacy sub-accounts, holds the 'tickets' contact permission).
  *
  * All responses are JSON: {"success": bool, ...}
  */
@@ -18,15 +20,28 @@ require_once __DIR__ . '/lib/Vault.php';
 use SecureVault\Vault;
 use WHMCS\Database\Capsule;
 
-header('Content-Type: application/json');
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store, no-cache, must-revalidate, private');
+header('Pragma: no-cache');
+header('X-Content-Type-Options: nosniff');
 
-function sv_respond($data)
+function sv_respond($data, $statusCode = 200)
 {
+    if ($statusCode !== 200) {
+        http_response_code($statusCode);
+    }
     echo json_encode($data);
     exit;
 }
 
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    sv_respond(['success' => false, 'message' => 'Method not allowed.'], 405);
+}
+
 $action = $_POST['action'] ?? '';
+if (!in_array($action, ['list', 'add', 'reveal', 'delete'], true)) {
+    sv_respond(['success' => false, 'message' => 'Unknown action.'], 400);
+}
 
 // ---------------------------------------------------------------
 // Determine caller session status
@@ -36,7 +51,13 @@ $isAdmin = isset($_SESSION['adminid']) && (int) $_SESSION['adminid'] > 0;
 $isClient = isset($_SESSION['uid']) && (int) $_SESSION['uid'] > 0;
 
 if (!$isAdmin && !$isClient) {
-    sv_respond(['success' => false, 'message' => 'Not authenticated.']);
+    sv_respond(['success' => false, 'message' => 'Not authenticated.'], 401);
+}
+
+// Fail-closed CSRF validation on all vault endpoints (list, add, reveal, delete)
+$token = is_string($_POST['token'] ?? null) ? $_POST['token'] : '';
+if (!class_exists('\WHMCS\Session\Token') || !\WHMCS\Session\Token::validate($token)) {
+    sv_respond(['success' => false, 'message' => 'CSRF verification failed.'], 403);
 }
 
 // ---------------------------------------------------------------
@@ -58,29 +79,43 @@ $ticketId = isset($_POST['ticketid']) ? (int) $_POST['ticketid'] : 0;
 
 function sv_find_ticket($ticketId)
 {
-    if (!$ticketId) {
+    if ($ticketId <= 0) {
         return null;
     }
-    $ticket = Capsule::table('tbltickets')->where('id', $ticketId)->first();
-    if (!$ticket) {
-        // Fallback: check by tracking number (tid) if internal ID wasn't found
-        $ticket = Capsule::table('tbltickets')->where('tid', $ticketId)->first();
-    }
-    return $ticket;
+    return Capsule::table('tbltickets')->where('id', $ticketId)->first();
 }
 
 function sv_client_owns_ticket($ticket, $clientId)
 {
-    if (!$ticket) {
+    if (!$ticket || $clientId <= 0) {
         return false;
     }
     // tbltickets.userid = 0 for tickets opened by non-clients/guests.
-    return (int) $ticket->userid === (int) $clientId;
+    if ((int) $ticket->userid <= 0 || (int) $ticket->userid !== (int) $clientId) {
+        return false;
+    }
+
+    // Enforce legacy sub-account contact ticket permission if logged in as a contact
+    if (!empty($_SESSION['cid'])) {
+        $contact = Capsule::table('tblcontacts')
+            ->where('id', (int) $_SESSION['cid'])
+            ->where('userid', (int) $clientId)
+            ->first();
+        if (!$contact || empty($contact->subaccount)) {
+            return false;
+        }
+        $perms = array_filter(array_map('trim', explode(',', (string) ($contact->permissions ?? ''))));
+        if (!in_array('tickets', $perms, true)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 function sv_admin_has_ticket_access($ticket, $adminId)
 {
-    if (!$ticket) {
+    if (!$ticket || $adminId <= 0) {
         return false;
     }
     $admin = Capsule::table('tbladmins')->where('id', $adminId)->first();
@@ -88,29 +123,54 @@ function sv_admin_has_ticket_access($ticket, $adminId)
         return false;
     }
 
-    // In WHMCS, WHMCS's own admin-area access control already gates the
-    // View Ticket page. Any active logged-in admin staff member has access.
-    return true;
+    // Full Administrators (role ID 1) bypass department restrictions in WHMCS
+    if ((int) $admin->roleid === 1) {
+        return true;
+    }
+
+    // Staff member explicitly assigned/flagged to this ticket
+    if (isset($ticket->flag) && (int) $ticket->flag === (int) $adminId) {
+        return true;
+    }
+
+    // In WHMCS, tbltickets.did holds the department ID and tbladmins.supportdepts
+    // holds a comma-separated list of assigned department IDs.
+    $ticketDeptId = $ticket->did ?? ($ticket->deptid ?? null);
+    if ($ticketDeptId === null || $ticketDeptId === '') {
+        return false;
+    }
+
+    $assignedDepts = array_filter(
+        array_map('trim', explode(',', (string) ($admin->supportdepts ?? ''))),
+        function ($d) {
+            return $d !== '';
+        }
+    );
+
+    return in_array((string) $ticketDeptId, $assignedDepts, true);
 }
 
 if (!$ticketId && $action !== 'reveal' && $action !== 'delete') {
-    sv_respond(['success' => false, 'message' => 'Missing or invalid ticket reference.']);
+    sv_respond(['success' => false, 'message' => 'Missing or invalid ticket reference.'], 400);
 }
 
 // Determine target ticket ID to check authorization for this request
 $targetTicketId = $ticketId;
 if (in_array($action, ['reveal', 'delete'], true)) {
     $entryId = (int) ($_POST['id'] ?? 0);
-    $entryTicketId = Vault::getTicketIdForEntry($entryId);
+    $entryTicketId = $entryId > 0 ? Vault::getTicketIdForEntry($entryId) : null;
     if (!$entryTicketId) {
-        sv_respond(['success' => false, 'message' => 'Entry not found.']);
+        sv_respond(['success' => false, 'message' => 'Entry not found or not authorized.'], 403);
     }
     $targetTicketId = $entryTicketId;
 }
 
 $ticketObj = sv_find_ticket($targetTicketId);
 if (!$ticketObj) {
-    sv_respond(['success' => false, 'message' => 'Ticket not found.']);
+    if (in_array($action, ['reveal', 'delete'], true)) {
+        sv_respond(['success' => false, 'message' => 'Entry not found or not authorized.'], 403);
+    }
+    sv_respond(['success' => false, 'message' => 'Ticket not found or not authorized.'], 403);
 }
 
 // Normalize IDs to internal tbltickets.id
@@ -125,10 +185,14 @@ $adminAuthorized = $isAdmin && sv_admin_has_ticket_access($ticketObj, (int) $_SE
 
 if (!$clientAuthorized && !$adminAuthorized) {
     if (in_array($action, ['reveal', 'delete'], true)) {
-        sv_respond(['success' => false, 'message' => 'Not authorized for this entry.']);
-    } else {
-        sv_respond(['success' => false, 'message' => 'Not authorized for this ticket.']);
+        sv_respond(['success' => false, 'message' => 'Entry not found or not authorized.'], 403);
     }
+    sv_respond(['success' => false, 'message' => 'Ticket not found or not authorized.'], 403);
+}
+
+// Disallow all vault operations on closed tickets
+if (strtolower((string) ($ticketObj->status ?? '')) === 'closed') {
+    sv_respond(['success' => false, 'message' => 'This ticket is closed. Vault data is disabled for closed tickets.'], 403);
 }
 
 // ---------------------------------------------------------------
@@ -146,14 +210,6 @@ if ($adminAuthorized) {
     $callerName = $client ? trim($client->firstname . ' ' . $client->lastname) : 'Client';
 }
 
-// CSRF validation for state-changing actions
-if (in_array($action, ['add', 'delete'], true)) {
-    $token = $_POST['token'] ?? '';
-    if (class_exists('\WHMCS\Session\Token') && !\WHMCS\Session\Token::validate($token)) {
-        sv_respond(['success' => false, 'message' => 'CSRF verification failed.']);
-    }
-}
-
 // ---------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------
@@ -161,12 +217,12 @@ if (in_array($action, ['add', 'delete'], true)) {
 switch ($action) {
 
     case 'list':
-        $entries = Vault::listEntries($ticketId);
+        $entries = Vault::listEntries($targetTicketId);
         sv_respond([
             'success' => true,
             'entries' => array_map(function ($e) {
                 return [
-                    'id' => $e->id,
+                    'id' => (int) $e->id,
                     'label' => $e->label,
                     'entry_type' => $e->entry_type,
                     'added_by_type' => $e->added_by_type,
@@ -177,27 +233,33 @@ switch ($action) {
         break;
 
     case 'add':
-        $label = $_POST['label'] ?? '';
-        $value = $_POST['value'] ?? '';
+        $label = is_string($_POST['label'] ?? null) ? $_POST['label'] : '';
+        $value = is_string($_POST['value'] ?? null) ? $_POST['value'] : '';
 
         try {
-            Vault::addEntry($ticketId, $label, $value, $callerType, $callerId, $callerName);
+            $newId = Vault::addEntry($targetTicketId, $label, $value, $callerType, $callerId, $callerName);
+            if (function_exists('logActivity')) {
+                logActivity("SecureVault: {$callerType} #{$callerId} added entry #{$newId} to ticket #{$targetTicketId}");
+            }
             sv_respond(['success' => true]);
         } catch (\InvalidArgumentException $e) {
-            sv_respond(['success' => false, 'message' => $e->getMessage()]);
+            sv_respond(['success' => false, 'message' => $e->getMessage()], 400);
         } catch (\Exception $e) {
-            sv_respond(['success' => false, 'message' => 'Failed to save entry.']);
+            sv_respond(['success' => false, 'message' => 'Failed to save entry.'], 500);
         }
         break;
 
     case 'reveal':
         $entryId = (int) ($_POST['id'] ?? 0);
-        $data = Vault::revealEntry($entryId);
+        $data = Vault::revealEntry($entryId, $targetTicketId);
         if (!$data) {
-            sv_respond(['success' => false, 'message' => 'Entry not found.']);
+            sv_respond(['success' => false, 'message' => 'Entry not found or not authorized.'], 403);
         }
         if ($data['value'] === null) {
-            sv_respond(['success' => false, 'message' => 'Decryption failed.']);
+            sv_respond(['success' => false, 'message' => 'Decryption failed.'], 500);
+        }
+        if (function_exists('logActivity')) {
+            logActivity("SecureVault: {$callerType} #{$callerId} revealed entry #{$entryId} on ticket #{$targetTicketId}");
         }
         sv_respond(['success' => true, 'value' => $data['value']]);
         break;
@@ -205,9 +267,12 @@ switch ($action) {
     case 'delete':
         $entryId = (int) ($_POST['id'] ?? 0);
         Vault::deleteEntry($entryId);
+        if (function_exists('logActivity')) {
+            logActivity("SecureVault: {$callerType} #{$callerId} deleted entry #{$entryId} from ticket #{$targetTicketId}");
+        }
         sv_respond(['success' => true]);
         break;
 
     default:
-        sv_respond(['success' => false, 'message' => 'Unknown action.']);
+        sv_respond(['success' => false, 'message' => 'Unknown action.'], 400);
 }

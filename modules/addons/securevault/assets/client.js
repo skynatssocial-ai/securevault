@@ -37,8 +37,8 @@
 
     function esc(s) {
         var d = document.createElement('div');
-        d.innerText = (s == null) ? '' : String(s);
-        return d.innerHTML;
+        d.textContent = (s == null) ? '' : String(s);
+        return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     function post(action, data) {
@@ -121,8 +121,8 @@
             '<div class="sv-sub">' + subText + '</div>' +
             '<div class="sv-list"></div>' +
             '<div class="sv-form-group">' +
-                '<input type="text" class="sv-label" placeholder="Label (e.g. cPanel login)">' +
-                '<textarea class="sv-value" placeholder="Value(s) - e.g.&#10;Username: admin&#10;Password: ...&#10;URL: ..."></textarea>' +
+                '<input type="text" class="sv-label" maxlength="191" autocomplete="off" placeholder="Label (e.g. cPanel login)">' +
+                '<textarea class="sv-value" autocomplete="off" placeholder="Value(s) - e.g.&#10;Username: admin&#10;Password: ...&#10;URL: ..."></textarea>' +
             '</div>' +
             '<div class="sv-actions">' +
                 '<button type="button" class="sv-btn sv-add sv-btn-primary">Add to vault</button>' +
@@ -185,7 +185,9 @@
             }
             var adderName = esc(opts.pending ? 'you' : (e.added_by_name || e.added_by_type));
 
-            html += '<tr data-id="' + (opts.pending ? idx : e.id) + '">' +
+            var rowId = opts.pending ? idx : parseInt(e.id, 10);
+
+            html += '<tr data-id="' + rowId + '">' +
                 '<td style="font-weight:600;color:#334155;">' + esc(e.label) + '</td>' +
                 '<td class="sv-value-cell">' + revealCell + '</td>' +
                 '<td class="sv-meta">' + adderName + badge + '</td>' +
@@ -249,10 +251,12 @@
 
     overlay.querySelector('.sv-add').addEventListener('click', function () {
         var label = labelInput.value.trim();
-        var value = valueInput.value.trim();
-        if (!label || !value) { alert('Please fill in both the label and the value(s).'); return; }
+        var value = valueInput.value;
+        if (!label || !value.trim()) { alert('Please fill in both the label and the value(s).'); return; }
+        if (label.length > 191) { alert('Label must be 191 characters or fewer.'); return; }
 
         if (isNew) {
+            if (pending.length >= 20) { alert('You can stage up to 20 entries per new ticket.'); return; }
             pending.push({ label: label, value: value });
             savePending(pending);
             labelInput.value = ''; valueInput.value = '';
@@ -280,11 +284,14 @@
             if (!form.querySelector('textarea[name="message"]')) { return; }
             var items = loadPending();
             if (!items.length) { return; }
-            var hidden = document.createElement('input');
-            hidden.type  = 'hidden';
-            hidden.name  = 'securevault_pending';
+            var hidden = form.querySelector('input[name="securevault_pending"]');
+            if (!hidden) {
+                hidden = document.createElement('input');
+                hidden.type = 'hidden';
+                hidden.name = 'securevault_pending';
+                form.appendChild(hidden);
+            }
             hidden.value = JSON.stringify(items);
-            form.appendChild(hidden);
         }, true);
     }
 

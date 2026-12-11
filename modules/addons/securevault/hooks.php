@@ -42,23 +42,13 @@ add_hook('ClientAreaPage', 1, function ($vars) {
 // Output loader wired to all client output hooks to ensure compatibility
 // with custom themes that may omit {$footeroutput} or {$headoutput} in templates.
 add_hook('ClientAreaHeaderOutput', 1, function ($vars) {
-    $html = Vault::renderClientWidgetLoader($vars);
-    if ($html) {
-        file_put_contents(__DIR__ . '/debug.log', "[" . date('Y-m-d H:i:s') . "] HeaderOutput rendered " . strlen($html) . " bytes\n", FILE_APPEND);
-    }
-    return $html;
+    return Vault::renderClientWidgetLoader($vars);
 });
 add_hook('ClientAreaHeadOutput', 1, function ($vars) {
-    $html = Vault::renderClientWidgetLoader($vars);
-    if ($html) {
-        file_put_contents(__DIR__ . '/debug.log', "[" . date('Y-m-d H:i:s') . "] HeadOutput rendered " . strlen($html) . " bytes\n", FILE_APPEND);
-    }
-    return $html;
+    return Vault::renderClientWidgetLoader($vars);
 });
 add_hook('ClientAreaFooterOutput', 1, function ($vars) {
-    $html = Vault::renderClientWidgetLoader($vars);
-    file_put_contents(__DIR__ . '/debug.log', "[" . date('Y-m-d H:i:s') . "] FooterOutput rendered " . strlen($html) . " bytes (template=" . (Vault::getClientPageVars()['templatefile'] ?? 'none') . ")\n", FILE_APPEND);
-    return $html;
+    return Vault::renderClientWidgetLoader($vars);
 });
 
 // -----------------------------------------------------------------
@@ -89,7 +79,13 @@ add_hook('TicketOpenAdmin', 1, function ($vars) {
     if (empty($vars['ticketid'])) {
         return;
     }
-    Vault::consumePendingFromRequest($vars['ticketid'], 'admin', $_SESSION['adminid'] ?? null, null);
+    $adminId = isset($_SESSION['adminid']) ? (int) $_SESSION['adminid'] : null;
+    $adminName = null;
+    if ($adminId) {
+        $admin = Capsule::table('tbladmins')->where('id', $adminId)->first();
+        $adminName = $admin ? trim($admin->firstname . ' ' . $admin->lastname) : null;
+    }
+    Vault::consumePendingFromRequest($vars['ticketid'], 'admin', $adminId, $adminName);
 });
 
 // -----------------------------------------------------------------
@@ -110,6 +106,10 @@ add_hook('TicketDelete', 1, function ($vars) {
     if (!empty($vars['ticketid'])) {
         Vault::purgeByTicketId($vars['ticketid']);
     }
+});
+
+add_hook('TicketMerge', 1, function ($vars) {
+    Vault::purgeOrphanedAndClosed();
 });
 
 // Safety-net sweep in case a status change ever happens through a code path

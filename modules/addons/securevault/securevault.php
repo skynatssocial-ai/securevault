@@ -104,17 +104,28 @@ function securevault_output($vars)
 {
     $modulelink = $vars['modulelink'];
 
-    if (isset($_POST['securevault_purge_all']) && $_POST['securevault_purge_all'] === '1') {
-        Capsule::table('mod_securevault_entries')->truncate();
-        echo '<div class="alert alert-success">All stored vault entries have been permanently deleted.</div>';
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['securevault_purge_all']) && $_POST['securevault_purge_all'] === '1') {
+        $postedToken = is_string($_POST['token'] ?? null) ? $_POST['token'] : '';
+        if (!class_exists('\WHMCS\Session\Token') || !\WHMCS\Session\Token::validate($postedToken)) {
+            echo '<div class="alert alert-danger">CSRF verification failed. Purge aborted.</div>';
+        } else {
+            Capsule::table('mod_securevault_entries')->truncate();
+            if (function_exists('logActivity')) {
+                $adminId = isset($_SESSION['adminid']) ? (int) $_SESSION['adminid'] : 0;
+                logActivity("SecureVault: Admin #{$adminId} manually purged ALL vault entries.");
+            }
+            echo '<div class="alert alert-success">All stored vault entries have been permanently deleted.</div>';
+        }
     }
 
+    $csrfToken = class_exists('\WHMCS\Session\Token') ? \WHMCS\Session\Token::get() : '';
     $totalEntries = Capsule::table('mod_securevault_entries')->count();
     $ticketsWithEntries = Capsule::table('mod_securevault_entries')->distinct()->count('ticket_id');
 
     echo '<h3>Secure Ticket Vault</h3>';
     echo '<p>Currently storing <strong>' . (int) $totalEntries . '</strong> encrypted entr' . ($totalEntries == 1 ? 'y' : 'ies') . ' across <strong>' . (int) $ticketsWithEntries . '</strong> ticket(s). Entries for a ticket are deleted automatically the moment that ticket is closed.</p>';
     echo '<form method="post" onsubmit="return confirm(\'This will immediately and permanently delete ALL stored vault entries for ALL tickets, including open ones. This cannot be undone. Continue?\');">';
+    echo '<input type="hidden" name="token" value="' . htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') . '">';
     echo '<input type="hidden" name="securevault_purge_all" value="1">';
     echo '<button type="submit" class="btn btn-danger btn-sm">Purge ALL vault entries now</button>';
     echo '</form>';
